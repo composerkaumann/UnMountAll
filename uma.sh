@@ -38,19 +38,42 @@ plist_value() {
     "$PLUTIL" -extract "$key_path" raw -o - "$plist" 2>/dev/null
 }
 
+# Registry entry IDs identify a media instance even when macOS reuses diskN.
+media_snapshot() {
+    /usr/sbin/ioreg -r -c IOMedia -l -w0 | /usr/bin/awk '
+        /<class .*[, ]id 0x/ {
+            id = $0
+            sub(/^.*[, ]id /, "", id)
+            sub(/,.*/, "", id)
+        }
+        /"BSD Name" = "/ && id ~ /^0x[0-9a-fA-F]+$/ {
+            split($0, fields, "\"")
+            print fields[4], id
+        }'
+}
+
 target_id() {
-    local kind="$1"
-    local target="$2"
-    /usr/bin/printf '%s:%s' "$kind" "$(encode "$target")"
+    local kind="$1" target="$2" identity
+    if [ "$kind" = network ]; then
+        identity="$(encode "$3")"
+    else
+        identity="$(/usr/bin/awk -v disk="${target#/dev/}" '$1 == disk {print $2; exit}' "$WORK_DIR/media")"
+        [ -n "$identity" ] || return 1
+    fi
+    /usr/bin/printf '%s:%s:%s' "$kind" "$(encode "$target")" "$identity"
 }
 
 emit_target() {
     local kind="$1"
     local name="$2"
     local detail="$3"
-    local target="$4"
+    local target="$4" id
+    id="$(target_id "$kind" "$target" "${5:-}")" || {
+        /usr/bin/printf 'Cannot verify media identity for %s.\n' "$target" >&2
+        return 1
+    }
     /usr/bin/printf 'target\t%s\t%s\t%s\t%s\t%s\n' \
-        "$(target_id "$kind" "$target")" \
+        "$id" \
         "$kind" \
         "$(encode "$name")" \
         "$(encode "$detail")" \
@@ -279,12 +302,13 @@ discover_network_mounts() {
         local name="${MOUNT_POINT##*/}"
         name="${name%.localized}"
         [ -n "$name" ] || name="$MOUNT_POINT"
-        emit_target network "$name" "$protocol • $MOUNT_SOURCE" "$MOUNT_POINT"
+        emit_target network "$name" "$protocol • $MOUNT_SOURCE" "$MOUNT_POINT" "$MOUNT_TYPE"$'\t'"$MOUNT_SOURCE"
     done <"$mounts_file"
 }
 
 discover() {
     local mounts_file="$WORK_DIR/mounts.txt"
+    media_snapshot >"$WORK_DIR/media"
     "$MOUNT" >"$mounts_file" 2>/dev/null || return 1
     discover_physical_disks "$mounts_file"
     discover_disk_images
@@ -329,6 +353,10 @@ unmount_network() {
         *) /usr/bin/printf 'Could not verify the current mount.\n' >&2; return 1 ;;
     esac
 
+    if [ "$(target_id network "$target" "$original")" != "$3" ]; then
+        /usr/bin/printf 'Network mount changed. Rescan before retrying.\n' >&2
+        return 1
+    fi
     if [ "$force" = true ]; then
         diskutil_output="$("$DISKUTIL" unmount force "$target" 2>&1)"
     else
@@ -367,14 +395,21 @@ unmount_network() {
 run_action() {
     local kind="$1"
     local target="$2"
-    local force="$3"
+    local force="$3" expected="$4"
+    if [ "$kind" != network ]; then
+        media_snapshot >"$WORK_DIR/media"
+        if [ "$(target_id "$kind" "$target")" != "$expected" ]; then
+            /usr/bin/printf 'Device changed or unavailable. Rescan before retrying.\n' >&2
+            return 1
+        fi
+    fi
     case "$kind:$force" in
         physical:false) "$DISKUTIL" eject "$target" ;;
         physical:true) "$DISKUTIL" eject force "$target" ;;
         image:false) "$DISKUTIL" eject "$target" ;;
         image:true) "$DISKUTIL" eject force "$target" ;;
-        network:false) unmount_network "$target" false ;;
-        network:true) unmount_network "$target" true ;;
+        network:false) unmount_network "$target" false "$expected" ;;
+        network:true) unmount_network "$target" true "$expected" ;;
         *) /usr/bin/printf 'Unsupported target type: %s\n' "$kind" >&2; return 64 ;;
     esac
 }
@@ -395,7 +430,7 @@ perform_one() {
     fi
 
     local output status
-    output="$(run_action "$kind" "$target" "$force" 2>&1)"
+    output="$(run_action "$kind" "$target" "$force" "$id" 2>&1)"
     status=$?
     if [ "$status" -eq 0 ]; then
         [ -n "$output" ] || output="Unmounted successfully."
@@ -429,6 +464,7 @@ perform_target() {
     local kind="$1"
     local target="$2"
     local force="$3"
+    local expected="${4:-}"
     local targets_file="$WORK_DIR/force-targets.tsv"
     discover >"$targets_file" || return 1
 
@@ -437,13 +473,17 @@ perform_target() {
         [ "$record" = target ] || continue
         decoded_target="$(decode "$target64")"
         if [ "$found_kind" = "$kind" ] && [ "$decoded_target" = "$target" ]; then
+            if [ -n "$expected" ] && [ "$expected" != "$id" ]; then
+                emit_result "$expected" "$kind" failure "$target" "" "Target changed. Rescan before retrying." "$target"
+                return
+            fi
             perform_one "$id" "$found_kind" "$(decode "$name64")" "$(decode "$detail64")" \
                 "$decoded_target" "$force" false
             return
         fi
     done <"$targets_file"
 
-    emit_result "$(target_id "$kind" "$target")" "$kind" failure "$target" "" \
+    emit_result "${expected:-$kind:$(encode "$target")}" "$kind" failure "$target" "" \
         "The target is no longer mounted or is not an allowed target." "$target"
 }
 
@@ -555,7 +595,7 @@ interactive_menu() {
         for index in "${selected[@]}"; do
             # Rediscover each target before acting: disk identifiers and mount
             # paths may have changed while the user was choosing a number.
-            perform_target "${kinds[$index]}" "${targets[$index]}" "${forces[$index]}" >"$result_file"
+            perform_target "${kinds[$index]}" "${targets[$index]}" "${forces[$index]}" "${ids[$index]}" >"$result_file"
             print_human <"$result_file"
             local result_id result_kind state rest
             while IFS=$'\t' read -r record result_id result_kind state rest; do
@@ -619,16 +659,16 @@ case "${1:-}" in
         perform_target "$2" "$3" false | print_human
         ;;
     --unmount-machine)
-        [ "$#" -eq 3 ] || { usage >&2; exit 64; }
-        perform_target "$2" "$3" false
+        [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || { usage >&2; exit 64; }
+        perform_target "$2" "$3" false "${4:-}"
         ;;
     --force)
         [ "$#" -eq 3 ] || { usage >&2; exit 64; }
         perform_target "$2" "$3" true | print_human
         ;;
     --force-machine)
-        [ "$#" -eq 3 ] || { usage >&2; exit 64; }
-        perform_target "$2" "$3" true
+        [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || { usage >&2; exit 64; }
+        perform_target "$2" "$3" true "${4:-}"
         ;;
     --refresh-finder)
         refresh_finder

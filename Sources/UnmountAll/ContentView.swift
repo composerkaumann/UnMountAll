@@ -23,7 +23,7 @@ struct ContentView: View {
             presenting: model.forceConfirmation
         ) { target in
             Button(target.kind.forceButtonTitle, role: .destructive) {
-                Task { await model.forceConfirmed() }
+                Task { await model.forceConfirmed(target) }
             }
             Button("Cancel", role: .cancel) {
                 model.forceConfirmation = nil

@@ -61,43 +61,32 @@ final class AppModel: ObservableObject {
     }
 
     func unmountAll() async {
-        guard !windowActionsDisabled, !targets.isEmpty else { return }
+        guard !windowActionsDisabled, hasNormalTargets else { return }
+        let selected = targets.filter { $0.failureMessage == nil && !$0.isLeftMounted }
         phase = .unmounting
-        statusMessage = "Unmounting all items…"
         defer { phase = .idle }
 
-        do {
-            let command = try await ScriptRunner.run(arguments: ["--unmount-all-machine"])
-            let results = MachineOutputParser.parse(command.output).compactMap {
-                if case let .result(result) = $0 { result } else { nil }
-            }
-            let failures = results.filter { $0.state == .failure }.map(\.target)
-            targets = failures
-
-            if results.isEmpty, command.status != 0 {
-                statusMessage = command.error.nonEmpty ?? "The unmount operation failed."
-            } else if failures.isEmpty {
-                statusMessage = results.isEmpty
-                    ? "No supported mounted items found."
-                    : "All \(results.count) items were unmounted successfully."
-            } else {
-                let successCount = results.count - failures.count
-                statusMessage = "Unmounted \(successCount) of \(results.count). Choose Force or Leave Mounted for each remaining item."
-            }
-        } catch {
-            statusMessage = error.localizedDescription
+        for target in selected {
+            await unmountSelected(target)
         }
+        let remaining = Set(targets.map(\.id))
+        let successes = selected.filter { !remaining.contains($0.id) }.count
+        statusMessage = "Unmounted \(successes) of \(selected.count)."
     }
 
     func unmount(_ target: MountTarget) async {
-        guard !windowActionsDisabled, target.failureMessage == nil else { return }
+        guard !windowActionsDisabled, targets.contains(target), !target.isLeftMounted, target.failureMessage == nil else { return }
         phase = .unmounting
-        statusMessage = "Unmounting \(target.name)…"
         defer { phase = .idle }
+        await unmountSelected(target)
+    }
+
+    private func unmountSelected(_ target: MountTarget) async {
+        statusMessage = "Unmounting \(target.name)…"
 
         do {
             let command = try await ScriptRunner.run(arguments: [
-                "--unmount-machine", target.kind.rawValue, target.target
+                "--unmount-machine", target.kind.rawValue, target.target, target.id
             ])
             guard let result = firstResult(from: command) else {
                 statusMessage = command.error.nonEmpty ?? "The unmount operation failed."
@@ -159,15 +148,16 @@ final class AppModel: ObservableObject {
         statusMessage = "\(target.name) will remain mounted."
     }
 
-    func forceConfirmed() async {
-        guard let target = forceConfirmation, !phase.isBusy else { return }
+    func forceConfirmed(_ target: MountTarget) async {
+        guard !phase.isBusy, targets.contains(target),
+              target.failureMessage != nil, !target.isLeftMounted else { return }
         forceConfirmation = nil
         phase = .forcing(target.id)
         statusMessage = "Forcing \(target.name)…"
         defer { phase = .idle }
 
         do {
-            let command = try await ScriptRunner.run(arguments: ["--force-machine", target.kind.rawValue, target.target])
+            let command = try await ScriptRunner.run(arguments: ["--force-machine", target.kind.rawValue, target.target, target.id])
             let result = firstResult(from: command)
 
             if result?.state == .success {
@@ -198,7 +188,7 @@ final class AppModel: ObservableObject {
             statusMessage = "Forcing \(target.name)…"
             do {
                 let command = try await ScriptRunner.run(arguments: [
-                    "--force-machine", target.kind.rawValue, target.target
+                    "--force-machine", target.kind.rawValue, target.target, target.id
                 ])
                 if let result = firstResult(from: command), result.state == .success {
                     targets.removeAll { $0.id == target.id }
