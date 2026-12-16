@@ -4,6 +4,7 @@
 # unmount supported network shares on macOS.
 
 set -u
+set -o pipefail
 
 # Silence even startup diagnostics in the unattended mode.
 if [ "${1:-}" = --auto ]; then
@@ -70,6 +71,7 @@ emit_target() {
     local target="$4" id
     id="$(target_id "$kind" "$target" "${5:-}")" || {
         /usr/bin/printf 'Cannot verify media identity for %s.\n' "$target" >&2
+        touch "$WORK_DIR/incomplete"
         return 1
     }
     /usr/bin/printf 'target\t%s\t%s\t%s\t%s\t%s\n' \
@@ -135,7 +137,7 @@ discover_physical_disks() {
     local mounts_file="$1"
 
     if ! "$DISKUTIL" list external physical >"$physical_list" 2>/dev/null; then
-        return
+        return 1
     fi
 
     /usr/bin/awk '/^\/dev\/disk[0-9]+ \(external, physical\):$/ {
@@ -144,7 +146,7 @@ discover_physical_disks() {
         [ -n "$disk" ] || continue
 
         local disk_info="$WORK_DIR/${disk}.plist"
-        "$DISKUTIL" info -plist "$disk" >"$disk_info" 2>/dev/null || continue
+        "$DISKUTIL" info -plist "$disk" >"$disk_info" 2>/dev/null || { touch "$WORK_DIR/incomplete"; continue; }
 
         local disk_tree media_name bus size mounted_names line
         disk_tree="$(plist_value "$disk_info" DeviceTreePath || true)"
@@ -163,7 +165,7 @@ discover_physical_disks() {
             local volume_device volume_info volume_tree volume_name
             volume_device="${MOUNT_SOURCE#/dev/}"
             volume_info="$WORK_DIR/${disk}-${volume_device}.plist"
-            "$DISKUTIL" info -plist "$MOUNT_SOURCE" >"$volume_info" 2>/dev/null || continue
+            "$DISKUTIL" info -plist "$MOUNT_SOURCE" >"$volume_info" 2>/dev/null || { touch "$WORK_DIR/incomplete"; continue; }
             volume_tree="$(plist_value "$volume_info" DeviceTreePath || true)"
 
             if [[ "$volume_device" == "$disk"s* ]] || \
@@ -191,6 +193,7 @@ discover_disk_images() {
     local image_info="$WORK_DIR/images.plist"
     "$HDIUTIL" info -plist >"$image_info" 2>/dev/null || return
 
+    "$PLUTIL" -extract images xml1 -o - "$image_info" >/dev/null 2>&1 || return 1
     local image_index=0
     while :; do
         local image_path
@@ -308,11 +311,22 @@ discover_network_mounts() {
 
 discover() {
     local mounts_file="$WORK_DIR/mounts.txt"
-    media_snapshot >"$WORK_DIR/media"
-    "$MOUNT" >"$mounts_file" 2>/dev/null || return 1
-    discover_physical_disks "$mounts_file"
-    discover_disk_images
-    discover_network_mounts "$mounts_file"
+    local status=0
+    rm -f "$WORK_DIR/incomplete"
+    media_snapshot >"$WORK_DIR/media" || status=2
+    "$MOUNT" >"$mounts_file" 2>/dev/null || {
+        echo "Could not read mounted volumes." >&2
+        return 1
+    }
+    # Images may be backed by files on external disks or network shares.
+    discover_disk_images || { echo "Could not scan disk images." >&2; status=2; }
+    discover_physical_disks "$mounts_file" || { echo "Could not scan external disks." >&2; status=2; }
+    discover_network_mounts "$mounts_file" || status=2
+    if [ -f "$WORK_DIR/incomplete" ] || [ "$status" -ne 0 ]; then
+        echo "Scan incomplete. Some mounted items may be missing." >&2
+        return 2
+    fi
+    return 0
 }
 
 action_description() {
@@ -438,6 +452,7 @@ perform_one() {
     else
         [ -n "$output" ] || output="The unmount command failed with status $status."
         emit_result "$id" "$kind" failure "$name" "$detail" "$output" "$target"
+        return 1
     fi
 }
 
@@ -445,14 +460,17 @@ perform_all() {
     local force="$1"
     local dry_run="$2"
     local targets_file="$WORK_DIR/targets.tsv"
-    discover >"$targets_file" || return 1
+    local scan_status=0
+    discover >"$targets_file" || scan_status=$?
+    [ "$scan_status" -ne 1 ] || return 1
 
     local record id kind name64 detail64 target64
     while IFS=$'\t' read -r record id kind name64 detail64 target64; do
         [ "$record" = target ] || continue
         perform_one "$id" "$kind" "$(decode "$name64")" "$(decode "$detail64")" \
-            "$(decode "$target64")" "$force" "$dry_run"
+            "$(decode "$target64")" "$force" "$dry_run" || scan_status=1
     done <"$targets_file"
+    return "$scan_status"
 }
 
 auto_unmount() {
@@ -466,7 +484,9 @@ perform_target() {
     local force="$3"
     local expected="${4:-}"
     local targets_file="$WORK_DIR/force-targets.tsv"
-    discover >"$targets_file" || return 1
+    local scan_status=0
+    discover >"$targets_file" || scan_status=$?
+    [ "$scan_status" -ne 1 ] || return 1
 
     local record id found_kind name64 detail64 target64 decoded_target
     while IFS=$'\t' read -r record id found_kind name64 detail64 target64; do
@@ -475,7 +495,7 @@ perform_target() {
         if [ "$found_kind" = "$kind" ] && [ "$decoded_target" = "$target" ]; then
             if [ -n "$expected" ] && [ "$expected" != "$id" ]; then
                 emit_result "$expected" "$kind" failure "$target" "" "Target changed. Rescan before retrying." "$target"
-                return
+                return 1
             fi
             perform_one "$id" "$found_kind" "$(decode "$name64")" "$(decode "$detail64")" \
                 "$decoded_target" "$force" false
@@ -485,6 +505,7 @@ perform_target() {
 
     emit_result "${expected:-$kind:$(encode "$target")}" "$kind" failure "$target" "" \
         "The target is no longer mounted or is not an allowed target." "$target"
+    return 1
 }
 
 print_human() {
@@ -507,7 +528,9 @@ interactive_menu() {
     : >"$failures_file"
 
     while :; do
-        if ! discover >"$targets_file"; then
+        local scan_status=0
+        discover >"$targets_file" || scan_status=$?
+        if [ "$scan_status" -eq 1 ]; then
             /usr/bin/printf 'Could not scan mounted items.\n' >&2
             return 1
         fi
@@ -595,7 +618,7 @@ interactive_menu() {
         for index in "${selected[@]}"; do
             # Rediscover each target before acting: disk identifiers and mount
             # paths may have changed while the user was choosing a number.
-            perform_target "${kinds[$index]}" "${targets[$index]}" "${forces[$index]}" "${ids[$index]}" >"$result_file"
+            perform_target "${kinds[$index]}" "${targets[$index]}" "${forces[$index]}" "${ids[$index]}" >"$result_file" || true
             print_human <"$result_file"
             local result_id result_kind state rest
             while IFS=$'\t' read -r record result_id result_kind state rest; do

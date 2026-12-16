@@ -12,6 +12,7 @@ final class AppModel: ObservableObject {
         var isBusy: Bool { self != .idle }
     }
 
+    private var scanIncomplete = false
     @Published private(set) var targets: [MountTarget] = []
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var statusMessage = "Scanning mounted items…"
@@ -43,13 +44,18 @@ final class AppModel: ObservableObject {
 
         do {
             let command = try await ScriptRunner.run(arguments: ["--list-machine"])
-            guard command.status == 0 else {
+            guard command.status == 0 || command.status == 2 else {
                 targets = []
                 statusMessage = command.error.nonEmpty ?? "Scanning failed."
                 return
             }
             targets = MachineOutputParser.parse(command.output).compactMap {
                 if case let .target(target) = $0 { target } else { nil }
+            }
+            scanIncomplete = command.status == 2
+            if scanIncomplete {
+                statusMessage = command.error.nonEmpty ?? String(localized: "Scan incomplete. Rescan to check missing items.")
+                return
             }
             statusMessage = targets.isEmpty
                 ? "No supported mounted items found."
@@ -71,7 +77,9 @@ final class AppModel: ObservableObject {
         }
         let remaining = Set(targets.map(\.id))
         let successes = selected.filter { !remaining.contains($0.id) }.count
-        statusMessage = "Unmounted \(successes) of \(selected.count)."
+        statusMessage = scanIncomplete
+            ? String(localized: "Scan incomplete. Unmounted \(successes) of \(selected.count) listed items.")
+            : "Unmounted \(successes) of \(selected.count)."
     }
 
     func unmount(_ target: MountTarget) async {
@@ -88,7 +96,7 @@ final class AppModel: ObservableObject {
             let command = try await ScriptRunner.run(arguments: [
                 "--unmount-machine", target.kind.rawValue, target.target, target.id
             ])
-            guard let result = firstResult(from: command) else {
+            guard let result = verifiedResult(from: command, for: target) else {
                 statusMessage = command.error.nonEmpty ?? "The unmount operation failed."
                 return
             }
@@ -158,7 +166,7 @@ final class AppModel: ObservableObject {
 
         do {
             let command = try await ScriptRunner.run(arguments: ["--force-machine", target.kind.rawValue, target.target, target.id])
-            let result = firstResult(from: command)
+            let result = verifiedResult(from: command, for: target)
 
             if result?.state == .success {
                 targets.removeAll { $0.id == target.id }
@@ -190,11 +198,11 @@ final class AppModel: ObservableObject {
                 let command = try await ScriptRunner.run(arguments: [
                     "--force-machine", target.kind.rawValue, target.target, target.id
                 ])
-                if let result = firstResult(from: command), result.state == .success {
+                if let result = verifiedResult(from: command, for: target), result.state == .success {
                     targets.removeAll { $0.id == target.id }
                     successCount += 1
                 } else {
-                    let message = firstResult(from: command)?.message
+                    let message = verifiedResult(from: command, for: target)?.message
                         ?? command.error.nonEmpty
                         ?? "Force operation failed."
                     updateFailure(for: target.id, message: message)
@@ -224,10 +232,14 @@ final class AppModel: ObservableObject {
         return target.isLeftMounted ? nil : target
     }
 
-    private func firstResult(from command: CommandResult) -> ActionResult? {
-        MachineOutputParser.parse(command.output).compactMap {
-            if case let .result(result) = $0 { result } else { nil }
-        }.first
+    private func verifiedResult(from command: CommandResult, for target: MountTarget) -> ActionResult? {
+        let records = MachineOutputParser.parse(command.output)
+        guard records.count == 1, case let .result(result) = records[0],
+              result.target.id == target.id, result.target.kind == target.kind,
+              result.target.target == target.target,
+              result.state == .failure || (result.state == .success && command.status == 0)
+        else { return nil }
+        return result
     }
 
     private func updateFailure(for id: String, message: String) {

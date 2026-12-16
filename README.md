@@ -128,3 +128,11 @@ The last successful version and build number are persisted in `VERSION` and
   same share remains mounted. Only explicit force actions pass `-f` to the
   fallback. Success is verified against the mount table before an item is
   removed from the app's list.
+
+### CLI exit status
+
+List and batch commands return 2 for an incomplete scan and still report known
+items. A failed action or an unavailable mount list returns 1. Batch operations
+try disk images before external disks and continue after individual failures.
+Single-target commands report the outcome for that target. Invalid arguments
+return 64. The unattended `--auto` mode remains silent and best effort.

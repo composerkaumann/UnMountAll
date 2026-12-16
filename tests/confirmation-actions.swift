@@ -8,10 +8,12 @@ struct CommandResult: Sendable {
 
 @MainActor
 enum ScriptRunner {
+    static var response: CommandResult?
     static var calls: [[String]] = []
 
     static func run(arguments: [String]) async throws -> CommandResult {
         calls.append(arguments)
+        if let response { return response }
         let encoded = ["Fixture", "Test disk", "/dev/disk999"].map {
             Data($0.utf8).base64EncodedString()
         }
@@ -60,5 +62,18 @@ struct ConfirmationActionsTest {
         precondition(ScriptRunner.calls == [["--refresh-finder"]])
         precondition(!model.windowActionsDisabled)
         print("PASS: Finder confirmation invokes only Refresh Finder")
+
+        let listing = "target\tfixture-id\timage\tQQ==\tQg==\tQw==\n"
+        ScriptRunner.response = CommandResult(output: listing, error: "Incomplete", status: 2)
+        await model.scan()
+        precondition(model.targets.count == 1 && model.statusMessage == "Incomplete")
+        let success = "result\tfixture-id\timage\tsuccess\tQQ==\tQg==\tRA==\tQw==\n"
+        ScriptRunner.response = CommandResult(output: success, error: "Interrupted", status: 1)
+        await model.unmountAll()
+        precondition(model.targets.count == 1)
+        ScriptRunner.response = CommandResult(output: success, error: "", status: 0)
+        await model.unmountAll()
+        precondition(model.targets.isEmpty)
+        print("PASS: partial scan and interrupted unmount")
     }
 }

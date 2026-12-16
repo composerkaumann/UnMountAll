@@ -31,16 +31,25 @@ enum ScriptRunner {
             process.standardError = standardError
 
             try process.run()
+            // Drain both pipes before waiting so a full pipe cannot block the child.
+            async let stdout = drain(standardOutput.fileHandleForReading)
+            async let stderr = drain(standardError.fileHandleForReading)
+            let (outputData, errorData) = await (stdout, stderr)
             process.waitUntilExit()
-
-            let outputData = standardOutput.fileHandleForReading.readDataToEndOfFile()
-            let errorData = standardError.fileHandleForReading.readDataToEndOfFile()
             return CommandResult(
                 output: String(decoding: outputData, as: UTF8.self),
                 error: String(decoding: errorData, as: UTF8.self),
                 status: process.terminationStatus
             )
         }.value
+    }
+
+    private static func drain(_ handle: FileHandle) async -> Data {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: handle.readDataToEndOfFile())
+            }
+        }
     }
 
     private static func locateScript() throws -> URL {
