@@ -1,3 +1,7 @@
+#if !arch(arm64)
+#error("UMA requires Apple Silicon (arm64).")
+#endif
+
 import SwiftUI
 
 @main

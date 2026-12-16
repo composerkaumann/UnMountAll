@@ -4,7 +4,7 @@ import PackageDescription
 
 let package = Package(
     name: "UnmountAll",
-    platforms: [.macOS(.v15)],
+    platforms: [.macOS(.v26)],
     products: [
         .executable(name: "UnmountAll", targets: ["UnmountAll"])
     ],
