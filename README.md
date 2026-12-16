@@ -88,8 +88,8 @@ or several separated by commas to unmount those items, `0` to unmount all,
 Failed items return in the menu marked
 `FORCE`; choosing them again requests force-unmount confirmation. Other
 selected items continue even if one fails. Use `uma --list` for a plain,
-noninteractive list. Repeat the install commands after
-updating the project to update the installed copy. The app uses its own
+noninteractive list. For CLI-only updates, repeat the install commands. Packaging the app updates
+both commands automatically. The app uses its own
 bundled `uma.sh` and does not depend on the command-line installation.
 
 ## SwiftUI app
@@ -99,11 +99,24 @@ shared Swift sources. The project includes the shell helper and app icon as
 bundle resources, targets Apple silicon, and uses `Config/Version.xcconfig` for
 the same version and build numbers as the packaging script.
 
-Build the native arm64 app:
+### Automatic local installation
+
+Build and install the native arm64 app and both CLI commands:
 
 ```sh
 ./package_app.sh
 ```
+
+Each successful `./package_app.sh` run installs `dist/UMA.app` in
+`/Applications/UMA.app` and copies its bundled script to `~/.local/bin/uma`
+and `~/.local/bin/uma.sh`. Run it as your regular user with write access to
+`/Applications`. Reopen UMA if it was running. New terminal invocations use
+the updated scripts immediately when `~/.local/bin` is on PATH.
+
+The installer temporarily keeps the previous files for rollback, checks the
+signature and both commands, then removes those backups. To retry installation
+of the existing build without increasing the version, run `./install_app.sh`.
+Xcode Build and Run alone leave installed copies unchanged.
 
 The result is `dist/UMA.app`. It is ad-hoc signed for local use and has
 a minimum system version of macOS 26.0. The app is not sandboxed because it

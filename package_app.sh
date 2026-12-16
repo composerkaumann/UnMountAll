@@ -106,4 +106,6 @@ if [ -d "$LEGACY_APP_DIR" ]; then
     /bin/rm -rf "$LEGACY_APP_DIR"
 fi
 
+"$ROOT_DIR/install_app.sh"
+
 /usr/bin/printf 'Built: %s (version %s, build %s)\n' "$APP_DIR" "$APP_VERSION" "$APP_BUILD"
