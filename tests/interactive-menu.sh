@@ -8,6 +8,7 @@ discover() {
     local number
     for ((number=1; number<=FIXTURE_COUNT; number++)); do
         [ ! -f "$FIXTURE_DIR/removed-$number" ] || continue
+        echo "disk$number 0x$number" >>"$WORK_DIR/media"
         emit_target physical "Test $number" "Fixture disk" "disk$number"
     done
 }

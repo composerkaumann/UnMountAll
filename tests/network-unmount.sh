@@ -39,7 +39,9 @@ check() {
     local force="$2" expected_status="$3" expected_calls="$4" actual_status=0
     /usr/bin/printf '//user@server/share on /Volumes/Test Share (smbfs, nodev)\n' >"$WORK_DIR/mount-state"
     : >"$WORK_DIR/calls"
-    run_action network '/Volumes/Test Share' "$force" >"$WORK_DIR/output" 2>&1 || actual_status=$?
+    local id
+    id="$(target_id network '/Volumes/Test Share' $'smbfs\t//user@server/share')"
+    run_action network '/Volumes/Test Share' "$force" "$id" >"$WORK_DIR/output" 2>&1 || actual_status=$?
     [ "$actual_status" -eq "$expected_status" ]
     /usr/bin/printf '%b' "$expected_calls" >"$WORK_DIR/expected"
     /usr/bin/cmp "$WORK_DIR/calls" "$WORK_DIR/expected"
@@ -58,9 +60,10 @@ check still-mounted true 1 'diskutil unmount force /Volumes/Test Share\numount -
 check changed true 1 'diskutil unmount force /Volumes/Test Share\n'
 
 discover() {
-    emit_target network 'Test Share' 'SMB fixture' '/Volumes/Test Share'
+    emit_target network 'Test Share' 'SMB fixture' '/Volumes/Test Share' $'smbfs\t//user@server/share'
 }
 MODE=busy
+echo '//user@server/share on /Volumes/Test Share (smbfs, nodev)' >"$WORK_DIR/mount-state"
 : >"$WORK_DIR/calls"
 auto_unmount >"$WORK_DIR/output" 2>&1
 [ ! -s "$WORK_DIR/output" ]
